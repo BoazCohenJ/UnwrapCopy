@@ -1,0 +1,70 @@
+❯ UnwrapCopy render probe. This user prompt
+  is also long enough that it is going to
+  wrap on a normal terminal, I think.
+
+● Here is a long paragraph with bold words,
+  inline code and a link to the docs
+  (https://example.com/docs/getting-started/wi
+  th/a/very/long/path?query=1234567890&other=a
+  bcdefghijklmnop) that certainly wraps on any
+  normal terminal width, and more so on a
+  narrow one.
+
+  Install it
+
+  1. Run this command, which is deliberately
+     long so that it wraps around the edge of
+     the terminal window:
+
+  docker run --rm -it --user 1000:1000 -v
+  ~/data/config:/config/tool -e
+  SOME_LONG_VARIABLE=value example/tool:1.71
+  copy source:path/to/files
+  /restore/path/to/files --progress
+  2. Then open https://example.com/auth/login?
+     client_id=9d1c250a-e61b-44d9-88ed-5944d19
+     62f5e&response_type=code&redirect_uri=htt
+     p%3A%2F%2Flocalhost%3A54545%2Fcallback&sc
+     ope=user%3Aprofile and sign in.
+     - A nested item with enough words in it
+       to make sure it wraps at eighty columns
+       or so, really.
+
+  def greet(name):
+      if name:
+          print("hello, this is a long string
+  literal which keeps going past the terminal
+  edge", name, sep=" -- ")
+          # tab indented
+
+      return None
+
+  Tool: alpha
+  What it does: Does the first thing, and
+    explains it at some length here
+  Notes: none
+  ────────────────────────────────────────
+  Tool: beta
+  What it does: Second
+  Notes: A fairly long note about the second
+    tool that wraps
+
+  ▎ A quoted line that is long enough to wrap
+  ▎ when the terminal is narrow, as most
+  ▎ quotes tend to be.
+
+  日本語のテキストも折り返されることがあります
+  ので、全角文字の幅を正しく扱えるかどうかをこ
+  こで確認しておきます。絵文字 🎉 も。
+
+  Snake_case_names and 2 * 3 * 4 and a  b and
+  C:\Users\me\file.txt stay. Last line.
+
+● Bash(curl -sSL --retry 3 https://example.com
+      /some/long/path/to/an/archive.tar.gz |
+      tar -xz -C /opt/example
+      --strip-components=1)
+  ⎿  first output line which is rather lo
+     ng and goes on and on until it has t
+     o wrap in the terminal
+     second line
