@@ -26,7 +26,6 @@ const attempts = 6
 
 func watch(cb Clipboard, s *Sessions, log io.Writer, stop <-chan struct{}) {
 	last := cb.Seq()
-	var looked time.Time
 	written := ""
 	failed := 0
 	tick := time.NewTicker(cb.Interval())
@@ -37,15 +36,14 @@ func watch(cb Clipboard, s *Sessions, log io.Writer, stop <-chan struct{}) {
 			return
 		case <-tick.C:
 		}
-		if !looked.IsZero() && time.Since(looked) > 5*time.Minute {
-			looked = time.Time{}
-			s.Forget()
-			debug.FreeOSMemory()
-		}
 		seq := cb.Seq()
 		if seq != last {
 			last, failed = seq, 0
 		} else if failed == 0 || failed >= attempts {
+			if s.looked { // it can be hours until the next copy, so don't keep the memory
+				s.looked = false
+				debug.FreeOSMemory()
+			}
 			continue
 		}
 		text, ok := cb.Read()
@@ -61,10 +59,7 @@ func watch(cb Clipboard, s *Sessions, log io.Writer, stop <-chan struct{}) {
 			continue
 		}
 		t := time.Now()
-		if looksRendered(splitClip(text)) {
-			looked = t
-		}
-		fixed, ok := Restore(text, s.Each())
+		fixed, ok := Restore(text, s.For(text))
 		if !ok || fixed == strings.ReplaceAll(text, "\r\n", "\n") {
 			continue
 		}

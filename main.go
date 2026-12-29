@@ -152,7 +152,7 @@ func fix() error {
 	if err != nil {
 		return err
 	}
-	if out, ok := Restore(string(in), newSessions(sessionRoots).Each()); ok {
+	if out, ok := Restore(string(in), newSessions(sessionRoots).For(string(in))); ok {
 		_, err = os.Stdout.WriteString(out)
 		return err
 	}

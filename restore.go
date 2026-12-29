@@ -235,12 +235,7 @@ func Restore(text string, sources func(yield func(*Source) bool)) (string, bool)
 	if !looksRendered(lines) {
 		return "", false
 	}
-	for len(lines) > 0 && lines[len(lines)-1].body == "" {
-		lines = lines[:len(lines)-1]
-	}
-	for len(lines) > 0 && lines[0].body == "" {
-		lines = lines[1:]
-	}
+	lines = trimBlank(lines)
 	if len(lines) == 0 {
 		return "", false
 	}
@@ -287,6 +282,16 @@ func Restore(text string, sources func(yield func(*Source) bool)) (string, bool)
 		res += "\n"
 	}
 	return res, true
+}
+
+func trimBlank(lines []clipLine) []clipLine {
+	for len(lines) > 0 && lines[len(lines)-1].body == "" {
+		lines = lines[:len(lines)-1]
+	}
+	for len(lines) > 0 && lines[0].body == "" {
+		lines = lines[1:]
+	}
+	return lines
 }
 
 // longestRun restores as many of the leading paragraphs as possible at once.

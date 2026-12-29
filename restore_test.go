@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"math/rand"
@@ -219,7 +220,7 @@ func TestSessions(t *testing.T) {
 	s := newSessions(func() []string { return []string{dir} })
 	check := func(clip, want string) {
 		t.Helper()
-		if got, ok := Restore(clip, s.Each()); !ok || got != want {
+		if got, ok := Restore(clip, s.For(clip)); !ok || got != want {
 			t.Errorf("ok=%v %q, want %q", ok, got, want)
 		}
 	}
@@ -248,8 +249,12 @@ func (f *fakeClipboard) isBusy() bool {
 	return false
 }
 
-func (f *fakeClipboard) Seq() uint64             { f.mu.Lock(); defer f.mu.Unlock(); return f.seq }
-func (f *fakeClipboard) Read() (string, bool)    { f.mu.Lock(); defer f.mu.Unlock(); return f.text, !f.isBusy() }
+func (f *fakeClipboard) Seq() uint64 { f.mu.Lock(); defer f.mu.Unlock(); return f.seq }
+func (f *fakeClipboard) Read() (string, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.text, !f.isBusy()
+}
 func (f *fakeClipboard) Interval() time.Duration { return time.Millisecond }
 func (f *fakeClipboard) Write(s string, seq uint64) error {
 	f.mu.Lock()
@@ -269,7 +274,8 @@ func (f *fakeClipboard) Write(s string, seq uint64) error {
 func TestNoSessionsAreListedOncePerCopy(t *testing.T) {
 	n := 0
 	s := newSessions(func() []string { n++; return nil })
-	Restore("  one paragraph here\n\n  another paragraph\n\n  and a third one", s.Each())
+	clip := "  one paragraph here\n\n  another paragraph\n\n  and a third one"
+	Restore(clip, s.For(clip))
 	if n != 1 {
 		t.Errorf("looked for sessions %d times", n)
 	}
@@ -328,4 +334,73 @@ func FuzzRestore(f *testing.F) {
 			t.Errorf("characters changed: %q -> %q", clip, got)
 		}
 	})
+}
+
+func TestReadsSessionsBackwards(t *testing.T) {
+	line := func(n int, b byte) string { return strings.Repeat(string(b), n) + "\n" }
+	all := []string{line(10, 'a'), line(chunk*2+7, 'b'), line(0, 'c'), line(chunk-1, 'd'), line(chunk/2, 'e'), line(3, 'f')}
+	for _, tail := range []string{"", "half a line"} {
+		p := filepath.Join(t.TempDir(), "s.jsonl")
+		whole := strings.Join(all, "")
+		os.WriteFile(p, []byte(whole+tail), 0o644)
+		r := newBackReader(found{path: p, size: int64(len(whole + tail))}, new([]byte))
+		got := ""
+		for {
+			b, ok := r.next()
+			if !ok {
+				break
+			}
+			if b[len(b)-1] != '\n' {
+				t.Error("not whole lines")
+			}
+			got = string(b) + got
+		}
+		if got != whole {
+			t.Errorf("tail %q: read %d bytes, want %d", tail, len(got), len(whole))
+		}
+	}
+}
+
+func TestPicturesAreSkipped(t *testing.T) {
+	pic := strings.Repeat("iVBORw0KGgo", 1000)
+	line := `{"type":"user","message":{"content":[{"type":"image","source":{"type":"base64","data":"` + pic + `"}},{"type":"text","text":"look at this: \"data\":\"` + pic + `\" ok"}]}}`
+	if short := dropImages([]byte(line)); len(short) != len(line)-len(pic) {
+		t.Errorf("%d of %d bytes left", len(short), len(line))
+	}
+	src := parseLine([]byte(line))
+	if len(src) != 1 || !strings.HasSuffix(string(src[0].text), `" ok`) || len(src[0].text) < len(pic) {
+		t.Errorf("got %d sources", len(src))
+	}
+}
+
+func TestSearchWords(t *testing.T) {
+	for _, c := range []struct{ clip, want string }{
+		{"● The implementation of\n  something", "implementation something"},
+		{"  one paragraph\n\n  yes no", ""}, // the second has no word to look for
+		{"  שלום עולם", ""},
+	} {
+		if got := string(bytes.Join(searchWords(c.clip), []byte(" "))); got != c.want {
+			t.Errorf("%q: %q, want %q", c.clip, got, c.want)
+		}
+	}
+}
+
+// Text whose words don't help must still be found, and so must an older session.
+func TestFindsOlderSessions(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, text string, age time.Duration) {
+		p := filepath.Join(dir, name+".jsonl")
+		os.WriteFile(p, []byte(`{"type":"assistant","message":{"content":"`+text+`"}}`+"\n"), 0o644)
+		at := time.Now().Add(-age)
+		os.Chtimes(p, at, at)
+	}
+	write("new", "something else entirely, not what was copied", time.Minute)
+	write("old", "it is so on the way to it, as he and we do", time.Hour)
+	write("older", "the implementation was finished a long time ago", 2*time.Hour)
+	s := newSessions(func() []string { return []string{dir} })
+	for _, clip := range []string{"  it is so on the way\n  to it, as he and we do", "  the implementation was\n  finished a long time ago"} {
+		if got, ok := Restore(clip, s.For(clip)); !ok || strings.Contains(got, "\n") {
+			t.Errorf("%v %q", ok, got)
+		}
+	}
 }

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"io"
@@ -10,34 +9,31 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
 const (
 	maxAge      = 14 * 24 * time.Hour
-	maxTail     = 64 << 20  // read at most this much of a session on first sight
-	maxCache    = 64 << 20  // text kept in memory
+	maxFile     = 64 << 20  // read at most this much of a session, from its end
+	maxScan     = 256 << 20 // read at most this much per copy when looking for words
+	maxParse    = 64 << 20  // and this much when every line has to be parsed
+	chunk       = 4 << 20
 	maxOutput   = 256 << 10 // longest tool output worth indexing
 	searchLimit = 1500 * time.Millisecond
 )
 
-// Sessions finds and caches the text of Claude Code session files. It only
-// reads, and only when something with Claude Code's layout was copied.
+// Sessions finds the original of copied text in Claude Code's session files. It
+// only reads, and only when something with Claude Code's layout was copied.
 type Sessions struct {
 	roots func() []string
-	files map[string]*sessionFile
 	now   func() time.Time
-}
 
-type sessionFile struct {
-	offset  int64
-	sources []*Source
-	size    int
-	used    time.Time
+	looked bool // since the watcher last gave memory back
 }
 
 func newSessions(roots func() []string) *Sessions {
-	return &Sessions{roots: roots, files: map[string]*sessionFile{}, now: time.Now}
+	return &Sessions{roots: roots, now: time.Now}
 }
 
 type found struct {
@@ -46,104 +42,217 @@ type found struct {
 	size int64
 }
 
+// recent lists the session files, most recently used first.
 func (s *Sessions) recent() []found {
-	var out []found
-	for _, root := range s.roots() {
-		filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+	var (
+		out []found
+		mu  sync.Mutex
+		wg  sync.WaitGroup
+	)
+	walk := func(dir string) {
+		defer wg.Done()
+		var here []found
+		filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 			if err != nil || d.IsDir() || !strings.HasSuffix(p, ".jsonl") {
 				return nil
 			}
 			if info, err := d.Info(); err == nil && s.now().Sub(info.ModTime()) < maxAge {
-				out = append(out, found{p, info.ModTime(), info.Size()})
+				here = append(here, found{p, info.ModTime(), info.Size()})
 			}
 			return nil
 		})
+		mu.Lock()
+		out = append(out, here...)
+		mu.Unlock()
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].mod.After(out[j].mod) })
+	// Each project has a folder. People have hundreds, so go through them side by side.
+	for _, root := range s.roots() {
+		dirs, _ := os.ReadDir(root)
+		for _, d := range dirs {
+			wg.Add(1)
+			go walk(filepath.Join(root, d.Name()))
+		}
+	}
+	wg.Wait()
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].mod.Equal(out[j].mod) {
+			return out[i].mod.After(out[j].mod)
+		}
+		return out[i].path < out[j].path
+	})
 	return out
 }
 
-// Each yields sources from the most recently used session back, newest text first.
-func (s *Sessions) Each() func(yield func(*Source) bool) {
-	var files []found
-	listed := false
-	deadline := s.now().Add(searchLimit)
-	return func(yield func(*Source) bool) {
+// For yields the sources the copied text can come from, newest first. Parsing
+// is the slow part, so only lines with one of the text's words are parsed.
+func (s *Sessions) For(text string) func(yield func(*Source) bool) {
+	var (
+		words    [][]byte
+		deadline = s.now().Add(searchLimit)
+		left     = int64(maxScan)
+		files    []found
+		file     *backReader
+		got      []*Source // so far, for the next part of the same text
+		buf      []byte
+		listed   bool
+		done     bool
+	)
+	// more looks through the next chunk.
+	more := func() {
 		if !listed { // once per copy, also when there is nothing to find
-			files, listed = s.recent(), true
+			files, listed, s.looked = s.recent(), true, true
+			if words = searchWords(text); words == nil {
+				left = maxParse
+			}
 		}
-		for _, f := range files {
-			if s.now().After(deadline) {
+		if file == nil {
+			if len(files) == 0 {
+				done = true
 				return
 			}
-			sf := s.load(f)
-			for i := len(sf.sources) - 1; i >= 0; i-- {
-				if s.now().After(deadline) || !yield(sf.sources[i]) {
-					return
+			file = newBackReader(files[0], &buf)
+			files = files[1:]
+		}
+		lines, ok := file.next()
+		if !ok {
+			file = nil
+			return
+		}
+		if left -= int64(len(lines)); left < 0 {
+			done = true
+		}
+		if words != nil && !containsAny(lines, words) {
+			return
+		}
+		for len(lines) > 0 {
+			i := bytes.LastIndexByte(lines[:len(lines)-1], '\n') + 1
+			line := lines[i:]
+			lines = lines[:i]
+			if words == nil || containsAny(line, words) {
+				srcs := parseLine(line)
+				for j := len(srcs) - 1; j >= 0; j-- {
+					got = append(got, srcs[j])
 				}
 			}
 		}
 	}
-}
-
-func (s *Sessions) load(f found) *sessionFile {
-	sf := s.files[f.path]
-	if sf == nil || f.size < sf.offset {
-		sf = &sessionFile{offset: max(0, f.size-maxTail)}
-		s.files[f.path] = sf
-	}
-	sf.used = s.now()
-	if f.size > sf.offset {
-		if fh, err := os.Open(f.path); err == nil {
-			sf.read(fh)
-			fh.Close()
-		}
-		s.trim(sf)
-	}
-	return sf
-}
-
-func (sf *sessionFile) read(fh io.ReadSeeker) {
-	if _, err := fh.Seek(sf.offset, io.SeekStart); err != nil {
-		return
-	}
-	r := bufio.NewReaderSize(fh, 1<<20)
-	for {
-		line, err := r.ReadBytes('\n')
-		if err != nil {
-			return // a half-written last line is read next time
-		}
-		sf.offset += int64(len(line))
-		for _, src := range parseLine(line) {
-			sf.sources = append(sf.sources, src)
-			sf.size += 5*len(src.text) + 5*len(src.key)
-		}
-	}
-}
-
-// trim forgets the least recently used sessions when the cache grows too big.
-func (s *Sessions) trim(keep *sessionFile) {
-	total := 0
-	for _, f := range s.files {
-		total += f.size
-	}
-	for total > maxCache {
-		oldest := ""
-		for p, f := range s.files {
-			if f != keep && f.size > 0 && (oldest == "" || f.used.Before(s.files[oldest].used)) {
-				oldest = p
+	return func(yield func(*Source) bool) {
+		for i := 0; ; i++ {
+			for i >= len(got) {
+				if done || s.now().After(deadline) {
+					return
+				}
+				more()
+			}
+			if s.now().After(deadline) || !yield(got[i]) {
+				return
 			}
 		}
-		if oldest == "" {
-			return
-		}
-		total -= s.files[oldest].size
-		delete(s.files, oldest)
 	}
 }
 
-// Forget drops the cached text.
-func (s *Sessions) Forget() { s.files = map[string]*sessionFile{} }
+// searchWords picks words that are also in the session file, whatever the
+// window did to the lines. Every paragraph gets one, because they can come from
+// different messages. It returns nil if a paragraph has no usable word.
+func searchWords(text string) [][]byte {
+	const shortest, most = 5, 12
+	var out [][]byte
+	ps := splitParagraphs(trimBlank(splitClip(text)))
+	each := max(1, 3/max(1, len(ps)))
+	if len(ps) > most {
+		return nil
+	}
+	for _, p := range ps {
+		var ws []string
+		for _, l := range p.lines {
+			ws = append(ws, strings.FieldsFunc(l.body, func(r rune) bool {
+				return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9')
+			})...)
+		}
+		sort.SliceStable(ws, func(i, j int) bool { return len(ws[i]) > len(ws[j]) })
+		n := 0
+		for i, w := range ws {
+			if n == each || len(w) < shortest {
+				break
+			}
+			if i == 0 || w != ws[i-1] {
+				out = append(out, []byte(w))
+				n++
+			}
+		}
+		if n == 0 {
+			return nil
+		}
+	}
+	return out
+}
+
+func containsAny(b []byte, words [][]byte) bool {
+	for _, w := range words {
+		if bytes.Contains(b, w) {
+			return true
+		}
+	}
+	return false
+}
+
+// backReader reads a file from its end, in chunks of whole lines. A chunk is
+// valid until the next one is read. The file isn't kept open in between.
+type backReader struct {
+	path  string
+	start int64 // of what has been read
+	low   int64 // don't read before this
+	buf   *[]byte
+	rest  []byte
+	first bool
+}
+
+func newBackReader(f found, buf *[]byte) *backReader {
+	return &backReader{path: f.path, start: f.size, low: max(0, f.size-maxFile), buf: buf, first: true}
+}
+
+func (r *backReader) next() ([]byte, bool) {
+	if r.start <= r.low {
+		return nil, false
+	}
+	fh, err := os.Open(r.path)
+	if err != nil {
+		return nil, false
+	}
+	defer fh.Close()
+	for r.start > r.low {
+		from := max(r.low, r.start-chunk)
+		n := int(r.start - from)
+		if need := n + len(r.rest); cap(*r.buf) < need {
+			*r.buf = make([]byte, max(need, chunk+chunk/4))
+		}
+		buf := (*r.buf)[:n+len(r.rest)]
+		if _, err := fh.ReadAt(buf[:n], from); err != nil && err != io.EOF {
+			return nil, false
+		}
+		copy(buf[n:], r.rest)
+		r.start, r.rest = from, r.rest[:0]
+		if r.first { // a half-written last line is read next time
+			i := bytes.LastIndexByte(buf, '\n')
+			if i < 0 {
+				continue
+			}
+			buf, r.first = buf[:i+1], false
+		}
+		if from > 0 { // the first line starts in the chunk before
+			i := bytes.IndexByte(buf, '\n')
+			if i < 0 {
+				i = len(buf) - 1
+			}
+			r.rest = append(r.rest, buf[:i+1]...)
+			buf = buf[i+1:]
+		}
+		if len(buf) > 0 {
+			return buf, true
+		}
+	}
+	return nil, false
+}
 
 type record struct {
 	Type    string `json:"type"`
@@ -167,6 +276,8 @@ func parseLine(line []byte) []*Source {
 	if !bytes.Contains(line, []byte(`"message"`)) || bytes.HasPrefix(line, []byte(`{"type":"api-`)) {
 		return nil
 	}
+	// Only what was said is wanted, not the pictures: they can be megabytes.
+	line = dropImages(line)
 	var rec record
 	if json.Unmarshal(line, &rec) != nil || (rec.Type != "assistant" && rec.Type != "user") {
 		return nil
@@ -198,6 +309,33 @@ func parseLine(line []byte) []*Source {
 		}
 	}
 	return out
+}
+
+// dropImages empties long "data" values. They are base64, so they end at the next
+// quote, and in a text the quotes around the name would be escaped.
+func dropImages(line []byte) []byte {
+	const longest = 4 << 10
+	name := []byte(`"data":"`)
+	if len(line) <= longest || !bytes.Contains(line, name) {
+		return line
+	}
+	var out []byte
+	for {
+		i := bytes.Index(line, name)
+		if i < 0 {
+			return append(out, line...)
+		}
+		i += len(name)
+		n := bytes.IndexByte(line[i:], '"')
+		if n < 0 {
+			return append(out, line...)
+		}
+		out = append(out, line[:i]...)
+		if n <= longest {
+			out = append(out, line[i:i+n]...)
+		}
+		line = line[i+n:]
+	}
 }
 
 // decodeContent reads a content field, which is a string or a list of parts.
