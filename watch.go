@@ -12,17 +12,23 @@ import (
 type Clipboard interface {
 	// Seq changes whenever the clipboard does.
 	Seq() uint64
-	// Read returns the text, or false if there is none or it is marked private.
+	// Read returns the text, or false if there is none, it is marked private, or
+	// another program is holding the clipboard.
 	Read() (string, bool)
 	// Write replaces the text, unless the clipboard changed after seq.
 	Write(text string, seq uint64) error
 	Interval() time.Duration
 }
 
+// Another program can hold the clipboard for a moment after a copy, so a failed
+// read or write is tried again on this many ticks.
+const attempts = 6
+
 func watch(cb Clipboard, s *Sessions, log io.Writer, stop <-chan struct{}) {
 	last := cb.Seq()
 	var looked time.Time
 	written := ""
+	failed := 0
 	tick := time.NewTicker(cb.Interval())
 	defer tick.Stop()
 	for {
@@ -37,14 +43,21 @@ func watch(cb Clipboard, s *Sessions, log io.Writer, stop <-chan struct{}) {
 			debug.FreeOSMemory()
 		}
 		seq := cb.Seq()
-		if seq == last {
+		if seq != last {
+			last, failed = seq, 0
+		} else if failed == 0 || failed >= attempts {
 			continue
 		}
-		last = seq
 		text, ok := cb.Read()
+		if !ok {
+			failed++
+			continue
+		}
+		tries := failed
+		failed = 0
 		// Recognise our own text by content: skipping "the change we just made"
 		// would also skip something copied right after it.
-		if !ok || len(text) > 1<<20 || strings.ReplaceAll(text, "\r\n", "\n") == written {
+		if len(text) > 1<<20 || strings.ReplaceAll(text, "\r\n", "\n") == written {
 			continue
 		}
 		t := time.Now()
@@ -55,7 +68,9 @@ func watch(cb Clipboard, s *Sessions, log io.Writer, stop <-chan struct{}) {
 		if !ok || fixed == strings.ReplaceAll(text, "\r\n", "\n") {
 			continue
 		}
-		if cb.Write(fixed, seq) == nil {
+		if cb.Write(fixed, seq) != nil {
+			failed = tries + 1
+		} else {
 			written = fixed
 			fmt.Fprintf(log, "%s  restored %d characters, %d rows -> %d (%d ms)\n", t.Format("15:04:05"),
 				len([]rune(fixed)), rows(text), rows(fixed), time.Since(t).Milliseconds())

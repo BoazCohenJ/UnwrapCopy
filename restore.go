@@ -464,7 +464,8 @@ func (s *Source) apply(chars []clipChar, k int, firstLine clipLine, inside bool)
 		// pend: ignorable characters since the last match, plus the matched one.
 		g := 0
 		// A [text](url) link is drawn as "text (url)": a space the source lacks.
-		link := strings.Contains(string(gap), "](")
+		asIs := s.raw || s.inCode(cur) // shown exactly as written
+		link := !asIs && strings.Contains(string(gap), "](")
 		for _, c := range pend {
 			// Whitespace the source has before this character.
 			end := len(gap)
@@ -483,7 +484,11 @@ func (s *Source) apply(chars []clipChar, k int, firstLine clipLine, inside bool)
 			case c.breaks > 0:
 				if i := strings.LastIndexByte(ws, '\n'); i >= 0 {
 					multi = true
-					out.WriteString(strings.Repeat("\n", c.breaks))
+					n := c.breaks
+					if asIs { // spaces past the window's edge can leave an extra empty row
+						n = min(n, strings.Count(ws, "\n"))
+					}
+					out.WriteString(strings.Repeat("\n", n))
 					ind := ws[i+1:]
 					if !s.raw && !s.inCode(cur) {
 						ind = strings.Repeat(" ", max(0, c.indent-2))
@@ -491,6 +496,8 @@ func (s *Source) apply(chars []clipChar, k int, firstLine clipLine, inside bool)
 					out.WriteString(ind)
 				} else if c.breaks > 1 {
 					return false // a blank row where the source has none
+				} else if asIs && ws == "" && ignorable(c.r) && end == len(gap) {
+					return false // that character isn't here: the same text in another place
 				} else if ws != "" {
 					out.WriteString(ws)
 				} else if link {
@@ -501,7 +508,11 @@ func (s *Source) apply(chars []clipChar, k int, firstLine clipLine, inside bool)
 				if prev >= 0 && !ignorable(c.r) && len(pend) == 1 && !link && (c.space > 0) != (ws != "") {
 					return false
 				}
-				out.WriteString(strings.Repeat(" ", c.space))
+				if asIs && c.space > 0 && strings.Contains(ws, "\t") {
+					out.WriteString(ws) // tabs are drawn as spaces
+				} else {
+					out.WriteString(strings.Repeat(" ", c.space))
+				}
 			}
 			out.WriteRune(c.r)
 			if end < len(gap) {

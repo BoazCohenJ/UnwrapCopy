@@ -51,7 +51,11 @@ func main() {
 	case "stop":
 		err = stopRunning()
 	case "install":
-		if err = setAutostart(true); err == nil {
+		// After an upgrade the old version is still the one running: replace it.
+		if err = setAutostart(true); err == nil && isRunning() {
+			err = stopRunning()
+		}
+		if err == nil {
 			err = start()
 		}
 		if err == nil {

@@ -34,9 +34,13 @@ func lock() (func(), bool) {
 	if err != nil {
 		return nil, false
 	}
-	if syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
-		f.Close()
-		return nil, false
+	// isRunning takes the lock for an instant to look; that must not count as another copy.
+	for i := 0; syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil; i++ {
+		if i == 10 {
+			f.Close()
+			return nil, false
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	f.Truncate(0)
 	f.WriteAt([]byte(strconv.Itoa(os.Getpid())), 0)

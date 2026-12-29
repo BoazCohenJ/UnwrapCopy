@@ -66,10 +66,11 @@ func (s *Sessions) recent() []found {
 // Each yields sources from the most recently used session back, newest text first.
 func (s *Sessions) Each() func(yield func(*Source) bool) {
 	var files []found
+	listed := false
 	deadline := s.now().Add(searchLimit)
 	return func(yield func(*Source) bool) {
-		if files == nil {
-			files = s.recent()
+		if !listed { // once per copy, also when there is nothing to find
+			files, listed = s.recent(), true
 		}
 		for _, f := range files {
 			if s.now().After(deadline) {
@@ -77,7 +78,7 @@ func (s *Sessions) Each() func(yield func(*Source) bool) {
 			}
 			sf := s.load(f)
 			for i := len(sf.sources) - 1; i >= 0; i-- {
-				if !yield(sf.sources[i]) {
+				if s.now().After(deadline) || !yield(sf.sources[i]) {
 					return
 				}
 			}

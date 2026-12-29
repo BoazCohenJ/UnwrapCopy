@@ -155,9 +155,9 @@ func lock() (func(), bool) {
 }
 
 func isRunning() bool {
-	h, _, _ := pOpenMutex.Call(0x100000 /* SYNCHRONIZE */, 0, uintptr(unsafe.Pointer(utf16(instanceName))))
+	h, _, e := pOpenMutex.Call(0x100000 /* SYNCHRONIZE */, 0, uintptr(unsafe.Pointer(utf16(instanceName))))
 	if h == 0 {
-		return false
+		return e == syscall.ERROR_ACCESS_DENIED // a copy started as administrator
 	}
 	syscall.CloseHandle(syscall.Handle(h))
 	return true
@@ -169,6 +169,9 @@ func stopRunning() error {
 		return nil
 	}
 	h, _, e := pOpenEvent.Call(2 /* EVENT_MODIFY_STATE */, 0, uintptr(unsafe.Pointer(utf16(stopName))))
+	if e == syscall.ERROR_ACCESS_DENIED {
+		return errors.New("it was started as administrator, so stop it from an administrator terminal")
+	}
 	if h == 0 {
 		return e
 	}

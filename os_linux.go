@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -49,7 +50,16 @@ func (c *linuxClipboard) Seq() uint64 {
 	return h.Sum64()
 }
 
-func (c *linuxClipboard) Read() (string, bool) { return c.get() }
+func (c *linuxClipboard) Read() (string, bool) {
+	// Password managers mark what they copy with this. xsel can't ask for it.
+	if strings.HasSuffix(c.read[0], "xclip") {
+		hint := &linuxClipboard{read: append(slices.Clone(c.read), "-t", "x-kde-passwordManagerHint")}
+		if h, ok := hint.get(); ok && strings.TrimSpace(h) == "secret" {
+			return "", false
+		}
+	}
+	return c.get()
+}
 
 func (c *linuxClipboard) Write(text string, seq uint64) error {
 	if c.Seq() != seq {

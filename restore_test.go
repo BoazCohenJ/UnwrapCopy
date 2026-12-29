@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"io"
 	"math/rand"
 	"os"
@@ -164,6 +165,10 @@ func TestCases(t *testing.T) {
 		{"glob star at a break", "```\nrm -rf build/*.log dist/*.tmp\n```", "  rm -rf build/*.log\n  dist/*.tmp", "rm -rf build/*.log dist/*.tmp"},
 		{"shell parens", "```\necho $(date) && (cd sub && make)\n```", "  echo $(date) &&\n  (cd sub && make)", "echo $(date) && (cd sub && make)"},
 		{"hebrew reversed by the renderer", "**שלום** לכולם, זאת בדיקה (קצרה) של 25 מילים", "  לש )הרצק( הקידב תאז ,םלוכל םולש\n  םילימ 25", "שלום לכולם, זאת בדיקה (קצרה) של 25 מילים"},
+		{"brackets cut in code", "```\n{\"link\":\"[name](thread://v2/3c11340f)\"}\n```", "  {\"link\":\"[name\n  ](thread://v2/3c11340f)\"}", "{\"link\":\"[name](thread://v2/3c11340f)\"}"},
+		{"empty row from trailing spaces", "```\nfirst line here      \nsecond line\n```", "  first line here\n\n  second line", "first line here\nsecond line"},
+		{"tabs between columns", "```\nname\tkind\tsize\n```", "  name    kind    size", "name\tkind\tsize"},
+		{"same code twice", "```\n[[\n  12345678\n],\n[[\n  12345678\n]\n]\n```", "    12345678\n  ]\n  ]", "  12345678\n]\n]"},
 		{"emoji form dropped", "⚠️ Careful with this one, it wraps", "  ⚠ Careful with this one,\n  it wraps", "⚠ Careful with this one, it wraps"},
 	}
 	for _, c := range cases {
@@ -232,14 +237,26 @@ type fakeClipboard struct {
 	mu   sync.Mutex
 
 	after string
+	busy  int // reads and writes that fail first
+}
+
+func (f *fakeClipboard) isBusy() bool {
+	if f.busy > 0 {
+		f.busy--
+		return true
+	}
+	return false
 }
 
 func (f *fakeClipboard) Seq() uint64             { f.mu.Lock(); defer f.mu.Unlock(); return f.seq }
-func (f *fakeClipboard) Read() (string, bool)    { f.mu.Lock(); defer f.mu.Unlock(); return f.text, true }
+func (f *fakeClipboard) Read() (string, bool)    { f.mu.Lock(); defer f.mu.Unlock(); return f.text, !f.isBusy() }
 func (f *fakeClipboard) Interval() time.Duration { return time.Millisecond }
 func (f *fakeClipboard) Write(s string, seq uint64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.isBusy() {
+		return errors.New("busy")
+	}
 	f.text = s
 	f.seq++
 	if f.after != "" { // someone copies again at once
@@ -247,6 +264,39 @@ func (f *fakeClipboard) Write(s string, seq uint64) error {
 		f.seq++
 	}
 	return nil
+}
+
+func TestNoSessionsAreListedOncePerCopy(t *testing.T) {
+	n := 0
+	s := newSessions(func() []string { n++; return nil })
+	Restore("  one paragraph here\n\n  another paragraph\n\n  and a third one", s.Each())
+	if n != 1 {
+		t.Errorf("looked for sessions %d times", n)
+	}
+}
+
+func TestWatchRetriesABusyClipboard(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "s.jsonl"), []byte(`{"type":"assistant","message":{"content":[{"type":"text","text":"npm install --save-dev typescript"}]}}`+"\n"), 0o644)
+	cb := &fakeClipboard{}
+	stop := make(chan struct{})
+	defer close(stop)
+	go watch(cb, newSessions(func() []string { return []string{dir} }), io.Discard, stop)
+	time.Sleep(20 * time.Millisecond)
+	cb.mu.Lock()
+	cb.text, cb.busy = "  npm install --save-dev\n  typescript", 3
+	cb.seq++
+	cb.mu.Unlock()
+	for i := 0; i < 200; i++ {
+		cb.mu.Lock()
+		got := cb.text
+		cb.mu.Unlock()
+		if got == "npm install --save-dev typescript" {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Error("gave up on a busy clipboard")
 }
 
 func TestWatch(t *testing.T) {
