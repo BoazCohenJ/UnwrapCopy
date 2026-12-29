@@ -110,7 +110,7 @@ The tests run on [screens captured from Claude Code](testdata) at six window wid
 
 ## Privacy
 
-No network access, no telemetry, and nothing is written to disk except the setting that starts it at login (and a small process-id file on macOS and Linux). It only reads session files, and only after you copy something with Claude Code's layout. Copies that a password manager marks as private are skipped on Windows and macOS.
+No network access, no telemetry, and nothing is written to disk except the setting that starts it at login (and a small process-id file on macOS and Linux). It only reads session files, and only after you copy something with Claude Code's layout. Copies that a password manager marks as private are skipped on Windows and macOS, and on Linux if you use `xclip`.
 
 ## Build it yourself
 
